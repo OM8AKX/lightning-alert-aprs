@@ -1,0 +1,21 @@
+[Unit]
+Description=Lightning Alert APRS + Web Dashboard (Blitzortung)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Zmeň User a cesty podľa potreby (alebo použi install.sh)
+User=pi
+WorkingDirectory=/home/pi/lightning-alert-aprs
+ExecStart=/home/pi/lightning-alert-aprs/venv/bin/python /home/pi/lightning-alert-aprs/lightning_alert.py
+Restart=always
+RestartSec=15
+Environment=PYTHONUNBUFFERED=1
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lightning-alert
+
+[Install]
+WantedBy=multi-user.target
