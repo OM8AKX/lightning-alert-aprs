@@ -36,6 +36,9 @@ GEOHASHES = ["u2x", "u2z", "u2w", "u2y", "u2r", "u2p", "u2n", "u2q", "u3", "u8",
 
 WEB_HOST = "0.0.0.0"
 WEB_PORT = 8081
+
+# Nadpis dashboardu (zobrazí sa v hlavičke a v title)
+DASHBOARD_TITLE = "⚡ Výskyt bleskov do 150 km od Košíc"
 # ========================================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -176,7 +179,7 @@ DASHBOARD = """
 <html>
 <head>
 <meta charset="utf-8">
-<title>Lightning Alert – Košice 150 km</title>
+<title>{{ title }}</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
@@ -194,7 +197,7 @@ DASHBOARD = """
 </head>
 <body>
 <header>
-  <h1>⚡ Výskyt bleskov do 150 km od Košíc</h1>
+  <h1>{{ title }}</h1>
   <div id="status">Načítavam…</div>
 </header>
 <div id="map"></div>
@@ -267,7 +270,7 @@ setInterval(refresh, 15000);
 
 @app.route("/")
 def index():
-    return render_template_string(DASHBOARD)
+    return render_template_string(DASHBOARD, title=DASHBOARD_TITLE)
 
 # -------------------- Main --------------------
 if __name__ == "__main__":
