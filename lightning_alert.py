@@ -154,10 +154,12 @@ def api_stats():
     # histogram vzdialeností
     bins = [0]*6  # 0-25, 25-50, 50-75, 75-100, 100-125, 125-150
     times = []
+    distances = []
     for ts, dist, _, _ in recent_strikes:
         idx = min(5, int(dist // 25))
         bins[idx] += 1
         times.append(ts)
+        distances.append(dist)
 
     # počet za posledných 10 minút po minútach
     minute_counts = [0]*10
@@ -166,11 +168,21 @@ def api_stats():
         if 0 <= age_min < 10:
             minute_counts[9 - age_min] += 1
 
+    nearest = round(min(distances), 1) if distances else None
+    farthest = round(max(distances), 1) if distances else None
+    avg_dist = round(sum(distances) / len(distances), 1) if distances else None
+    peak_min = max(minute_counts) if minute_counts else 0
+
     return jsonify({
         "distance_bins": bins,
-        "distance_labels": ["0-25", "25-50", "50-75", "75-100", "100-125", "125-150"],
+        "distance_labels": ["0–25", "25–50", "50–75", "75–100", "100–125", "125–150"],
         "time_counts": minute_counts,
-        "time_labels": [f"-{9-i}m" for i in range(10)]
+        "time_labels": [f"-{9-i} min" for i in range(10)],
+        "total": len(distances),
+        "nearest_km": nearest,
+        "farthest_km": farthest,
+        "avg_km": avg_dist,
+        "peak_per_min": peak_min
     })
 
 # -------------------- HTML Dashboard --------------------
@@ -179,20 +191,95 @@ DASHBOARD = """
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ title }}</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <style>
-  body { margin:0; font-family: system-ui,sans-serif; background:#0f172a; color:#e2e8f0; }
-  header { padding:12px 20px; background:#1e293b; display:flex; justify-content:space-between; align-items:center; }
-  h1 { margin:0; font-size:1.3rem; }
-  #status { font-size:0.9rem; color:#94a3b8; }
-  #map { height:55vh; }
-  .charts { display:grid; grid-template-columns:1fr 1fr; gap:16px; padding:16px; }
-  .card { background:#1e293b; border-radius:12px; padding:16px; }
-  canvas { max-height:220px; }
-  @media (max-width:800px){ .charts{grid-template-columns:1fr;} #map{height:40vh;} }
+  :root {
+    --bg: #0f172a;
+    --card: #1e293b;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --orange: #f97316;
+    --red: #ef4444;
+    --green: #22c55e;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); }
+  header {
+    padding:14px 20px; background:var(--card);
+    display:flex; justify-content:space-between; align-items:center;
+    border-bottom:1px solid var(--border);
+  }
+  h1 { margin:0; font-size:1.25rem; font-weight:600; }
+  #status { font-size:0.85rem; color:var(--muted); }
+  #map { height:48vh; min-height:280px; }
+
+  .stats {
+    display:grid;
+    grid-template-columns:repeat(4, 1fr);
+    gap:12px;
+    padding:16px 16px 0;
+  }
+  .stat-card {
+    background:var(--card);
+    border-radius:12px;
+    padding:14px 16px;
+    border:1px solid var(--border);
+    text-align:center;
+  }
+  .stat-card .value {
+    font-size:1.6rem;
+    font-weight:700;
+    line-height:1.2;
+  }
+  .stat-card .label {
+    font-size:0.75rem;
+    color:var(--muted);
+    margin-top:4px;
+    text-transform:uppercase;
+    letter-spacing:0.04em;
+  }
+  .stat-card.total .value { color:var(--accent); }
+  .stat-card.nearest .value { color:var(--red); }
+  .stat-card.avg .value { color:var(--orange); }
+  .stat-card.peak .value { color:var(--green); }
+
+  .charts {
+    display:grid;
+    grid-template-columns:1fr 1fr;
+    gap:16px;
+    padding:16px;
+  }
+  .card {
+    background:var(--card);
+    border-radius:12px;
+    padding:16px;
+    border:1px solid var(--border);
+  }
+  .card h2 {
+    margin:0 0 12px;
+    font-size:0.9rem;
+    font-weight:600;
+    color:var(--muted);
+    text-transform:uppercase;
+    letter-spacing:0.04em;
+  }
+  .chart-wrap { position:relative; height:220px; }
+
+  @media (max-width:900px) {
+    .stats { grid-template-columns:repeat(2, 1fr); }
+    .charts { grid-template-columns:1fr; }
+    #map { height:40vh; }
+  }
+  @media (max-width:500px) {
+    .stats { grid-template-columns:1fr 1fr; }
+    h1 { font-size:1.05rem; }
+  }
 </style>
 </head>
 <body>
@@ -200,10 +287,37 @@ DASHBOARD = """
   <h1>{{ title }}</h1>
   <div id="status">Načítavam…</div>
 </header>
+
 <div id="map"></div>
+
+<div class="stats">
+  <div class="stat-card total">
+    <div class="value" id="statTotal">–</div>
+    <div class="label">Celkom (10 min)</div>
+  </div>
+  <div class="stat-card nearest">
+    <div class="value" id="statNearest">–</div>
+    <div class="label">Najbližší</div>
+  </div>
+  <div class="stat-card avg">
+    <div class="value" id="statAvg">–</div>
+    <div class="label">Priemer</div>
+  </div>
+  <div class="stat-card peak">
+    <div class="value" id="statPeak">–</div>
+    <div class="label">Peak / min</div>
+  </div>
+</div>
+
 <div class="charts">
-  <div class="card"><canvas id="timeChart"></canvas></div>
-  <div class="card"><canvas id="distChart"></canvas></div>
+  <div class="card">
+    <h2>Aktivita po minútach</h2>
+    <div class="chart-wrap"><canvas id="timeChart"></canvas></div>
+  </div>
+  <div class="card">
+    <h2>Vzdialenosť úderov (km)</h2>
+    <div class="chart-wrap"><canvas id="distChart"></canvas></div>
+  </div>
 </div>
 
 <script>
@@ -212,53 +326,180 @@ L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
   attribution: '© OpenStreetMap'
 }).addTo(map);
 
-const circle = L.circle([48.72, 21.26], {radius:150000, color:'#38bdf8', fillOpacity:0.05}).addTo(map);
+const circle = L.circle([48.72, 21.26], {
+  radius: 150000,
+  color: '#38bdf8',
+  weight: 2,
+  fillOpacity: 0.04
+}).addTo(map);
+
 let markers = L.layerGroup().addTo(map);
 
+// Spoločné nastavenia grafov
+const chartDefaults = {
+  responsive: true,
+  maintainAspectRatio: false,
+  animation: { duration: 600, easing: 'easeOutQuart' },
+  plugins: {
+    legend: { display: false },
+    tooltip: {
+      backgroundColor: '#1e293b',
+      titleColor: '#e2e8f0',
+      bodyColor: '#94a3b8',
+      borderColor: '#334155',
+      borderWidth: 1,
+      padding: 10,
+      displayColors: false
+    }
+  },
+  scales: {
+    y: {
+      beginAtZero: true,
+      ticks: {
+        color: '#94a3b8',
+        precision: 0,
+        font: { size: 11 }
+      },
+      grid: { color: 'rgba(51,65,85,0.6)', drawBorder: false }
+    },
+    x: {
+      ticks: {
+        color: '#94a3b8',
+        font: { size: 11 }
+      },
+      grid: { display: false }
+    }
+  }
+};
+
+// Časový graf – čiara s výplňou
 const timeChart = new Chart(document.getElementById('timeChart'), {
-  type: 'bar',
-  data: { labels: [], datasets: [{ label: 'Blesky / min', data: [], backgroundColor: '#38bdf8' }] },
-  options: { plugins:{legend:{display:false}}, scales:{y:{beginAtZero:true, ticks:{color:'#94a3b8'}, grid:{color:'#334155'}}, x:{ticks:{color:'#94a3b8'}, grid:{color:'#334155'}}} }
+  type: 'line',
+  data: {
+    labels: [],
+    datasets: [{
+      label: 'Blesky / min',
+      data: [],
+      borderColor: '#38bdf8',
+      backgroundColor: 'rgba(56, 189, 248, 0.15)',
+      borderWidth: 2.5,
+      fill: true,
+      tension: 0.35,
+      pointRadius: 4,
+      pointHoverRadius: 6,
+      pointBackgroundColor: '#38bdf8',
+      pointBorderColor: '#0f172a',
+      pointBorderWidth: 2
+    }]
+  },
+  options: {
+    ...chartDefaults,
+    plugins: {
+      ...chartDefaults.plugins,
+      tooltip: {
+        ...chartDefaults.plugins.tooltip,
+        callbacks: {
+          label: ctx => `${ctx.parsed.y} úderov`
+        }
+      }
+    }
+  }
 });
+
+// Vzdialenostný graf – stĺpce s gradientom farieb
+const distColors = [
+  '#ef4444',  // 0-25   červená (blízko)
+  '#f97316',  // 25-50  oranžová
+  '#eab308',  // 50-75  žltá
+  '#84cc16',  // 75-100 zelená
+  '#22d3ee',  // 100-125 cyan
+  '#38bdf8'   // 125-150 modrá
+];
 
 const distChart = new Chart(document.getElementById('distChart'), {
   type: 'bar',
-  data: { labels: [], datasets: [{ label: 'Počet', data: [], backgroundColor: '#f97316' }] },
-  options: { plugins:{legend:{display:false}}, scales:{y:{beginAtZero:true, ticks:{color:'#94a3b8'}, grid:{color:'#334155'}}, x:{ticks:{color:'#94a3b8'}, grid:{color:'#334155'}}} }
+  data: {
+    labels: [],
+    datasets: [{
+      label: 'Počet',
+      data: [],
+      backgroundColor: distColors,
+      borderColor: distColors.map(c => c),
+      borderWidth: 0,
+      borderRadius: 6,
+      borderSkipped: false
+    }]
+  },
+  options: {
+    ...chartDefaults,
+    plugins: {
+      ...chartDefaults.plugins,
+      tooltip: {
+        ...chartDefaults.plugins.tooltip,
+        callbacks: {
+          title: ctx => `${ctx[0].label} km`,
+          label: ctx => `${ctx.parsed.y} úderov`
+        }
+      }
+    }
+  }
 });
 
 function colorByAge(age) {
-  if (age < 60) return '#ef4444';
+  if (age < 60)  return '#ef4444';
   if (age < 180) return '#f97316';
   if (age < 300) return '#eab308';
   return '#94a3b8';
 }
 
+function fmt(v, unit = '') {
+  if (v === null || v === undefined) return '–';
+  return unit ? `${v} ${unit}` : String(v);
+}
+
 async function refresh() {
   try {
     const [s, st] = await Promise.all([
-      fetch('/api/strikes').then(r=>r.json()),
-      fetch('/api/stats').then(r=>r.json())
+      fetch('/api/strikes').then(r => r.json()),
+      fetch('/api/stats').then(r => r.json())
     ]);
 
+    // Status v hlavičke
     document.getElementById('status').textContent =
-      `${s.count} bleskov za posledných 10 min | ${new Date().toLocaleTimeString()}`;
+      `${s.count} bleskov za posledných 10 min  ·  ${new Date().toLocaleTimeString()}`;
 
+    // Súhrnné karty
+    document.getElementById('statTotal').textContent = st.total;
+    document.getElementById('statNearest').textContent =
+      st.nearest_km != null ? `${st.nearest_km} km` : '–';
+    document.getElementById('statAvg').textContent =
+      st.avg_km != null ? `${st.avg_km} km` : '–';
+    document.getElementById('statPeak').textContent = st.peak_per_min;
+
+    // Mapa
     markers.clearLayers();
     s.strikes.forEach(p => {
       L.circleMarker([p.lat, p.lon], {
-        radius: 6, color: colorByAge(p.age), fillColor: colorByAge(p.age), fillOpacity: 0.8
-      }).bindPopup(`${p.dist} km<br>${p.time} UTC`).addTo(markers);
+        radius: 6,
+        color: colorByAge(p.age),
+        fillColor: colorByAge(p.age),
+        fillOpacity: 0.85,
+        weight: 1
+      }).bindPopup(`<b>${p.dist} km</b><br>${p.time} UTC`).addTo(markers);
     });
 
+    // Grafy
     timeChart.data.labels = st.time_labels;
     timeChart.data.datasets[0].data = st.time_counts;
-    timeChart.update();
+    timeChart.update('active');
 
     distChart.data.labels = st.distance_labels;
     distChart.data.datasets[0].data = st.distance_bins;
-    distChart.update();
-  } catch(e) { console.error(e); }
+    distChart.update('active');
+
+  } catch (e) {
+    console.error(e);
+  }
 }
 
 refresh();
