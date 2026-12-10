@@ -2,6 +2,7 @@
 """
 Lightning Alert → APRS + Web Dashboard (mapa + grafy)
 Okruh 150 km od Košíc, Blitzortung MQTT
+História: týždeň / mesiac / rok / 10 rokov (SQLite)
 """
 
 import json
@@ -9,9 +10,11 @@ import math
 import time
 import threading
 import logging
-from datetime import datetime, timezone
+import sqlite3
+import os
+from datetime import datetime, timezone, timedelta
 from collections import deque
-from flask import Flask, render_template_string, jsonify
+from flask import Flask, render_template_string, jsonify, request
 
 import paho.mqtt.client as mqtt
 import aprslib
@@ -39,17 +42,164 @@ WEB_PORT = 8081
 
 # Nadpis dashboardu (zobrazí sa v hlavičke a v title)
 DASHBOARD_TITLE = "⚡ Výskyt bleskov do 150 km od Košíc"
+
+# Cesta k SQLite databáze (história úderov)
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strikes.db")
 # ========================================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("lightning-aprs")
 
-# Dáta
+# Dáta v pamäti (posledných 10 min pre alert + živý dashboard)
 recent_strikes = deque(maxlen=500)   # (timestamp, dist_km, lat, lon)
 last_alert_time = 0.0
-strike_history = deque(maxlen=120)   # pre graf (čas, počet)
+_db_lock = threading.Lock()
 
 app = Flask(__name__)
+
+# -------------------- Databáza --------------------
+def init_db():
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS strikes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                lat REAL NOT NULL,
+                lon REAL NOT NULL,
+                dist REAL NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_strikes_ts ON strikes(ts)")
+        conn.commit()
+        conn.close()
+    log.info("SQLite DB ready: %s", DB_PATH)
+
+def save_strike(ts, lat, lon, dist):
+    try:
+        with _db_lock:
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute(
+                "INSERT INTO strikes (ts, lat, lon, dist) VALUES (?, ?, ?, ?)",
+                (ts, lat, lon, dist)
+            )
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        log.error("DB save error: %s", e)
+
+def query_history(period):
+    """Vráti agregovanú históriu pre dané obdobie."""
+    now = time.time()
+    periods = {
+        "week":  7 * 86400,
+        "month": 30 * 86400,
+        "year":  365 * 86400,
+        "10y":   10 * 365 * 86400,
+    }
+    if period not in periods:
+        period = "week"
+    since = now - periods[period]
+
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        rows = conn.execute(
+            "SELECT ts, dist FROM strikes WHERE ts >= ? ORDER BY ts",
+            (since,)
+        ).fetchall()
+        total = conn.execute(
+            "SELECT COUNT(*) FROM strikes WHERE ts >= ?", (since,)
+        ).fetchone()[0]
+        nearest = conn.execute(
+            "SELECT MIN(dist) FROM strikes WHERE ts >= ?", (since,)
+        ).fetchone()[0]
+        avg_dist = conn.execute(
+            "SELECT AVG(dist) FROM strikes WHERE ts >= ?", (since,)
+        ).fetchone()[0]
+        conn.close()
+
+    # Agregácia podľa obdobia
+    buckets = {}
+    labels = []
+
+    if period == "week":
+        # po dňoch (7 dí)
+        for i in range(6, -1, -1):
+            day = datetime.now(timezone.utc).date() - timedelta(days=i)
+            key = day.isoformat()
+            labels.append(day.strftime("%d.%m."))
+            buckets[key] = 0
+        for ts, _ in rows:
+            day = datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+            if day in buckets:
+                buckets[day] += 1
+        counts = [buckets[k] for k in sorted(buckets.keys())]
+
+    elif period == "month":
+        # po dňoch (posledných 30)
+        for i in range(29, -1, -1):
+            day = datetime.now(timezone.utc).date() - timedelta(days=i)
+            key = day.isoformat()
+            labels.append(day.strftime("%d.%m."))
+            buckets[key] = 0
+        for ts, _ in rows:
+            day = datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+            if day in buckets:
+                buckets[day] += 1
+        counts = [buckets[k] for k in sorted(buckets.keys())]
+
+    elif period == "year":
+        # po týždňoch (~52)
+        now_dt = datetime.now(timezone.utc)
+        for i in range(51, -1, -1):
+            week_start = (now_dt - timedelta(weeks=i)).date()
+            # ISO week key
+            iso = week_start.isocalendar()
+            key = f"{iso[0]}-W{iso[1]:02d}"
+            if key not in buckets:
+                labels.append(f"W{iso[1]}")
+                buckets[key] = 0
+        # re-build ordered
+        ordered_keys = []
+        for i in range(51, -1, -1):
+            week_start = (now_dt - timedelta(weeks=i)).date()
+            iso = week_start.isocalendar()
+            key = f"{iso[0]}-W{iso[1]:02d}"
+            ordered_keys.append(key)
+            if key not in buckets:
+                buckets[key] = 0
+        labels = []
+        for k in ordered_keys:
+            # label = week number
+            labels.append(k.split("-W")[1])
+        for ts, _ in rows:
+            dt = datetime.fromtimestamp(ts, timezone.utc)
+            iso = dt.isocalendar()
+            key = f"{iso[0]}-W{iso[1]:02d}"
+            if key in buckets:
+                buckets[key] += 1
+        counts = [buckets[k] for k in ordered_keys]
+
+    else:  # 10y – po rokoch
+        current_year = datetime.now(timezone.utc).year
+        for y in range(current_year - 9, current_year + 1):
+            key = str(y)
+            labels.append(key)
+            buckets[key] = 0
+        for ts, _ in rows:
+            y = str(datetime.fromtimestamp(ts, timezone.utc).year)
+            if y in buckets:
+                buckets[y] += 1
+        counts = [buckets[k] for k in labels]
+
+    return {
+        "period": period,
+        "labels": labels,
+        "counts": counts,
+        "total": total,
+        "nearest_km": round(nearest, 1) if nearest is not None else None,
+        "avg_km": round(avg_dist, 1) if avg_dist is not None else None,
+    }
 
 # -------------------- Pomocné funkcie --------------------
 def haversine(lat1, lon1, lat2, lon2):
@@ -109,7 +259,10 @@ def on_message(client, userdata, msg):
         now = time.time()
         recent_strikes.append((now, dist, lat, lon))
 
-        # vyčisti staré
+        # ulož do histórie (vždy)
+        save_strike(now, lat, lon, dist)
+
+        # vyčisti staré z pamäte (10 min okno)
         while recent_strikes and recent_strikes[0][0] < now - TIME_WINDOW_SEC:
             recent_strikes.popleft()
 
@@ -151,8 +304,7 @@ def api_strikes():
 @app.route("/api/stats")
 def api_stats():
     now = time.time()
-    # histogram vzdialeností
-    bins = [0]*6  # 0-25, 25-50, 50-75, 75-100, 100-125, 125-150
+    bins = [0]*6
     times = []
     distances = []
     for ts, dist, _, _ in recent_strikes:
@@ -161,7 +313,6 @@ def api_stats():
         times.append(ts)
         distances.append(dist)
 
-    # počet za posledných 10 minút po minútach
     minute_counts = [0]*10
     for ts in times:
         age_min = int((now - ts) // 60)
@@ -169,7 +320,6 @@ def api_stats():
             minute_counts[9 - age_min] += 1
 
     nearest = round(min(distances), 1) if distances else None
-    farthest = round(max(distances), 1) if distances else None
     avg_dist = round(sum(distances) / len(distances), 1) if distances else None
     peak_min = max(minute_counts) if minute_counts else 0
 
@@ -180,10 +330,15 @@ def api_stats():
         "time_labels": [f"-{9-i} min" for i in range(10)],
         "total": len(distances),
         "nearest_km": nearest,
-        "farthest_km": farthest,
         "avg_km": avg_dist,
         "peak_per_min": peak_min
     })
+
+@app.route("/api/history")
+def api_history():
+    period = request.args.get("period", "week")
+    data = query_history(period)
+    return jsonify(data)
 
 # -------------------- HTML Dashboard --------------------
 DASHBOARD = """
@@ -217,7 +372,7 @@ DASHBOARD = """
   }
   h1 { margin:0; font-size:1.25rem; font-weight:600; }
   #status { font-size:0.85rem; color:var(--muted); }
-  #map { height:48vh; min-height:280px; }
+  #map { height:42vh; min-height:240px; }
 
   .stats {
     display:grid;
@@ -232,17 +387,10 @@ DASHBOARD = """
     border:1px solid var(--border);
     text-align:center;
   }
-  .stat-card .value {
-    font-size:1.6rem;
-    font-weight:700;
-    line-height:1.2;
-  }
+  .stat-card .value { font-size:1.6rem; font-weight:700; line-height:1.2; }
   .stat-card .label {
-    font-size:0.75rem;
-    color:var(--muted);
-    margin-top:4px;
-    text-transform:uppercase;
-    letter-spacing:0.04em;
+    font-size:0.75rem; color:var(--muted); margin-top:4px;
+    text-transform:uppercase; letter-spacing:0.04em;
   }
   .stat-card.total .value { color:var(--accent); }
   .stat-card.nearest .value { color:var(--red); }
@@ -269,12 +417,74 @@ DASHBOARD = """
     text-transform:uppercase;
     letter-spacing:0.04em;
   }
-  .chart-wrap { position:relative; height:220px; }
+  .chart-wrap { position:relative; height:200px; }
+
+  /* História */
+  .history-section {
+    padding:0 16px 24px;
+  }
+  .history-header {
+    display:flex;
+    justify-content:space-between;
+    align-items:center;
+    flex-wrap:wrap;
+    gap:12px;
+    margin-bottom:12px;
+  }
+  .history-header h2 {
+    margin:0;
+    font-size:0.95rem;
+    font-weight:600;
+    color:var(--muted);
+    text-transform:uppercase;
+    letter-spacing:0.04em;
+  }
+  .period-btns {
+    display:flex;
+    gap:6px;
+    flex-wrap:wrap;
+  }
+  .period-btns button {
+    background:var(--card);
+    border:1px solid var(--border);
+    color:var(--muted);
+    padding:6px 14px;
+    border-radius:8px;
+    cursor:pointer;
+    font-size:0.85rem;
+    transition: all 0.15s;
+  }
+  .period-btns button:hover { border-color:var(--accent); color:var(--text); }
+  .period-btns button.active {
+    background:rgba(56,189,248,0.15);
+    border-color:var(--accent);
+    color:var(--accent);
+  }
+  .history-card {
+    background:var(--card);
+    border-radius:12px;
+    padding:16px;
+    border:1px solid var(--border);
+  }
+  .history-stats {
+    display:flex;
+    gap:24px;
+    margin-bottom:12px;
+    flex-wrap:wrap;
+  }
+  .history-stats .hs {
+    font-size:0.9rem;
+  }
+  .history-stats .hs span {
+    color:var(--accent);
+    font-weight:600;
+  }
+  .history-chart-wrap { position:relative; height:260px; }
 
   @media (max-width:900px) {
     .stats { grid-template-columns:repeat(2, 1fr); }
     .charts { grid-template-columns:1fr; }
-    #map { height:40vh; }
+    #map { height:36vh; }
   }
   @media (max-width:500px) {
     .stats { grid-template-columns:1fr 1fr; }
@@ -320,6 +530,27 @@ DASHBOARD = """
   </div>
 </div>
 
+<!-- HISTÓRIA -->
+<div class="history-section">
+  <div class="history-header">
+    <h2>História úderov</h2>
+    <div class="period-btns">
+      <button data-period="week" class="active">Týždeň</button>
+      <button data-period="month">Mesiac</button>
+      <button data-period="year">Rok</button>
+      <button data-period="10y">10 rokov</button>
+    </div>
+  </div>
+  <div class="history-card">
+    <div class="history-stats">
+      <div class="hs">Celkom: <span id="histTotal">–</span></div>
+      <div class="hs">Najbližší: <span id="histNearest">–</span></div>
+      <div class="hs">Priemer: <span id="histAvg">–</span></div>
+    </div>
+    <div class="history-chart-wrap"><canvas id="historyChart"></canvas></div>
+  </div>
+</div>
+
 <script>
 const map = L.map('map').setView([48.72, 21.26], 8);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -327,19 +558,16 @@ L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
 }).addTo(map);
 
 const circle = L.circle([48.72, 21.26], {
-  radius: 150000,
-  color: '#38bdf8',
-  weight: 2,
-  fillOpacity: 0.04
+  radius: 150000, color: '#38bdf8', weight: 2, fillOpacity: 0.04
 }).addTo(map);
 
 let markers = L.layerGroup().addTo(map);
+let currentPeriod = 'week';
 
-// Spoločné nastavenia grafov
 const chartDefaults = {
   responsive: true,
   maintainAspectRatio: false,
-  animation: { duration: 600, easing: 'easeOutQuart' },
+  animation: { duration: 500, easing: 'easeOutQuart' },
   plugins: {
     legend: { display: false },
     tooltip: {
@@ -355,41 +583,28 @@ const chartDefaults = {
   scales: {
     y: {
       beginAtZero: true,
-      ticks: {
-        color: '#94a3b8',
-        precision: 0,
-        font: { size: 11 }
-      },
+      ticks: { color: '#94a3b8', precision: 0, font: { size: 11 } },
       grid: { color: 'rgba(51,65,85,0.6)', drawBorder: false }
     },
     x: {
-      ticks: {
-        color: '#94a3b8',
-        font: { size: 11 }
-      },
+      ticks: { color: '#94a3b8', font: { size: 11 }, maxRotation: 45 },
       grid: { display: false }
     }
   }
 };
 
-// Časový graf – čiara s výplňou
 const timeChart = new Chart(document.getElementById('timeChart'), {
   type: 'line',
   data: {
     labels: [],
     datasets: [{
-      label: 'Blesky / min',
-      data: [],
+      label: 'Blesky / min', data: [],
       borderColor: '#38bdf8',
       backgroundColor: 'rgba(56, 189, 248, 0.15)',
-      borderWidth: 2.5,
-      fill: true,
-      tension: 0.35,
-      pointRadius: 4,
-      pointHoverRadius: 6,
+      borderWidth: 2.5, fill: true, tension: 0.35,
+      pointRadius: 4, pointHoverRadius: 6,
       pointBackgroundColor: '#38bdf8',
-      pointBorderColor: '#0f172a',
-      pointBorderWidth: 2
+      pointBorderColor: '#0f172a', pointBorderWidth: 2
     }]
   },
   options: {
@@ -398,36 +613,22 @@ const timeChart = new Chart(document.getElementById('timeChart'), {
       ...chartDefaults.plugins,
       tooltip: {
         ...chartDefaults.plugins.tooltip,
-        callbacks: {
-          label: ctx => `${ctx.parsed.y} úderov`
-        }
+        callbacks: { label: ctx => `${ctx.parsed.y} úderov` }
       }
     }
   }
 });
 
-// Vzdialenostný graf – stĺpce s gradientom farieb
-const distColors = [
-  '#ef4444',  // 0-25   červená (blízko)
-  '#f97316',  // 25-50  oranžová
-  '#eab308',  // 50-75  žltá
-  '#84cc16',  // 75-100 zelená
-  '#22d3ee',  // 100-125 cyan
-  '#38bdf8'   // 125-150 modrá
-];
+const distColors = ['#ef4444','#f97316','#eab308','#84cc16','#22d3ee','#38bdf8'];
 
 const distChart = new Chart(document.getElementById('distChart'), {
   type: 'bar',
   data: {
     labels: [],
     datasets: [{
-      label: 'Počet',
-      data: [],
+      label: 'Počet', data: [],
       backgroundColor: distColors,
-      borderColor: distColors.map(c => c),
-      borderWidth: 0,
-      borderRadius: 6,
-      borderSkipped: false
+      borderWidth: 0, borderRadius: 6, borderSkipped: false
     }]
   },
   options: {
@@ -445,6 +646,31 @@ const distChart = new Chart(document.getElementById('distChart'), {
   }
 });
 
+const historyChart = new Chart(document.getElementById('historyChart'), {
+  type: 'bar',
+  data: {
+    labels: [],
+    datasets: [{
+      label: 'Údery', data: [],
+      backgroundColor: 'rgba(56, 189, 248, 0.7)',
+      borderColor: '#38bdf8',
+      borderWidth: 0,
+      borderRadius: 4,
+      borderSkipped: false
+    }]
+  },
+  options: {
+    ...chartDefaults,
+    plugins: {
+      ...chartDefaults.plugins,
+      tooltip: {
+        ...chartDefaults.plugins.tooltip,
+        callbacks: { label: ctx => `${ctx.parsed.y} úderov` }
+      }
+    }
+  }
+});
+
 function colorByAge(age) {
   if (age < 60)  return '#ef4444';
   if (age < 180) return '#f97316';
@@ -452,10 +678,41 @@ function colorByAge(age) {
   return '#94a3b8';
 }
 
-function fmt(v, unit = '') {
-  if (v === null || v === undefined) return '–';
-  return unit ? `${v} ${unit}` : String(v);
+async function loadHistory(period) {
+  currentPeriod = period;
+  document.querySelectorAll('.period-btns button').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.period === period);
+  });
+  try {
+    const h = await fetch(`/api/history?period=${period}`).then(r => r.json());
+    document.getElementById('histTotal').textContent = h.total.toLocaleString('sk-SK');
+    document.getElementById('histNearest').textContent =
+      h.nearest_km != null ? `${h.nearest_km} km` : '–';
+    document.getElementById('histAvg').textContent =
+      h.avg_km != null ? `${h.avg_km} km` : '–';
+
+    historyChart.data.labels = h.labels;
+    historyChart.data.datasets[0].data = h.counts;
+
+    // farby podľa intenzity
+    const max = Math.max(...h.counts, 1);
+    historyChart.data.datasets[0].backgroundColor = h.counts.map(c => {
+      const t = c / max;
+      if (t > 0.7) return 'rgba(239, 68, 68, 0.8)';
+      if (t > 0.4) return 'rgba(249, 115, 22, 0.75)';
+      if (t > 0.15) return 'rgba(234, 179, 8, 0.7)';
+      return 'rgba(56, 189, 248, 0.65)';
+    });
+
+    historyChart.update('active');
+  } catch (e) {
+    console.error('History error', e);
+  }
 }
+
+document.querySelectorAll('.period-btns button').forEach(btn => {
+  btn.addEventListener('click', () => loadHistory(btn.dataset.period));
+});
 
 async function refresh() {
   try {
@@ -464,11 +721,9 @@ async function refresh() {
       fetch('/api/stats').then(r => r.json())
     ]);
 
-    // Status v hlavičke
     document.getElementById('status').textContent =
       `${s.count} bleskov za posledných 10 min  ·  ${new Date().toLocaleTimeString()}`;
 
-    // Súhrnné karty
     document.getElementById('statTotal').textContent = st.total;
     document.getElementById('statNearest').textContent =
       st.nearest_km != null ? `${st.nearest_km} km` : '–';
@@ -476,19 +731,14 @@ async function refresh() {
       st.avg_km != null ? `${st.avg_km} km` : '–';
     document.getElementById('statPeak').textContent = st.peak_per_min;
 
-    // Mapa
     markers.clearLayers();
     s.strikes.forEach(p => {
       L.circleMarker([p.lat, p.lon], {
-        radius: 6,
-        color: colorByAge(p.age),
-        fillColor: colorByAge(p.age),
-        fillOpacity: 0.85,
-        weight: 1
+        radius: 6, color: colorByAge(p.age), fillColor: colorByAge(p.age),
+        fillOpacity: 0.85, weight: 1
       }).bindPopup(`<b>${p.dist} km</b><br>${p.time} UTC`).addTo(markers);
     });
 
-    // Grafy
     timeChart.data.labels = st.time_labels;
     timeChart.data.datasets[0].data = st.time_counts;
     timeChart.update('active');
@@ -503,7 +753,10 @@ async function refresh() {
 }
 
 refresh();
+loadHistory('week');
 setInterval(refresh, 15000);
+// históriu obnovujeme menej často
+setInterval(() => loadHistory(currentPeriod), 60000);
 </script>
 </body>
 </html>
@@ -515,6 +768,7 @@ def index():
 
 # -------------------- Main --------------------
 if __name__ == "__main__":
+    init_db()
     log.info("Spúšťam MQTT + Web dashboard na porte %d", WEB_PORT)
     t = threading.Thread(target=mqtt_thread, daemon=True)
     t.start()
