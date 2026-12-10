@@ -29,7 +29,6 @@ CENTER_LAT = 48.67
 CENTER_LON = 19.70
 
 # Bounding box: Slovensko + cca 20 km za hranicami
-# (1° lat ≈ 111 km, 1° lon ≈ 74 km pri 48.5°N → 20 km ≈ 0.18° / 0.27°)
 SK_LAT_MIN = 47.55
 SK_LAT_MAX = 49.80
 SK_LON_MIN = 16.55
@@ -42,7 +41,6 @@ COOLDOWN_SEC    = 900
 MQTT_HOST = "blitzortung.ha.sed.pl"
 MQTT_PORT = 1883
 
-# Geohashes pokrývajúce celé Slovensko a okolie
 GEOHASHES = [
     "u2n", "u2p", "u2q", "u2r",
     "u2w", "u2x", "u2y", "u2z",
@@ -54,17 +52,14 @@ GEOHASHES = [
 WEB_HOST = "0.0.0.0"
 WEB_PORT = 8081
 
-# Nadpis dashboardu (zobrazí sa v hlavičke a v title)
 DASHBOARD_TITLE = "⚡ Blesky – Slovensko + 20 km"
 
-# Cesta k SQLite databáze (história úderov)
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strikes.db")
 # ========================================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("lightning-aprs")
 
-# Dáta v pamäti (posledných 10 min pre alert + živý dashboard)
 recent_strikes = deque(maxlen=2000)   # (timestamp, dist_km, lat, lon)
 last_alert_time = 0.0
 _db_lock = threading.Lock()
@@ -102,8 +97,39 @@ def save_strike(ts, lat, lon, dist):
     except Exception as e:
         log.error("DB save error: %s", e)
 
+def get_db_collection_info():
+    """Od kedy sa zbierajú dáta + celkový počet záznamov."""
+    try:
+        with _db_lock:
+            conn = sqlite3.connect(DB_PATH)
+            row = conn.execute("SELECT MIN(ts), COUNT(*) FROM strikes").fetchone()
+            conn.close()
+        if not row or row[0] is None:
+            return {"since": None, "since_ts": None, "total_all": 0, "running_for": None}
+        since_ts = row[0]
+        total_all = row[1]
+        since_dt = datetime.fromtimestamp(since_ts, timezone.utc)
+        delta = time.time() - since_ts
+        days = int(delta // 86400)
+        hours = int((delta % 86400) // 3600)
+        mins = int((delta % 3600) // 60)
+        if days > 0:
+            running = f"{days} d {hours} h"
+        elif hours > 0:
+            running = f"{hours} h {mins} min"
+        else:
+            running = f"{mins} min"
+        return {
+            "since": since_dt.strftime("%d.%m.%Y %H:%M UTC"),
+            "since_ts": since_ts,
+            "total_all": total_all,
+            "running_for": running,
+        }
+    except Exception as e:
+        log.error("DB info error: %s", e)
+        return {"since": None, "since_ts": None, "total_all": 0, "running_for": None}
+
 def query_history(period):
-    """Vráti agregovanú históriu pre dané obdobie."""
     now = time.time()
     periods = {
         "week":  7 * 86400,
@@ -118,8 +144,7 @@ def query_history(period):
     with _db_lock:
         conn = sqlite3.connect(DB_PATH)
         rows = conn.execute(
-            "SELECT ts, dist FROM strikes WHERE ts >= ? ORDER BY ts",
-            (since,)
+            "SELECT ts, dist FROM strikes WHERE ts >= ? ORDER BY ts", (since,)
         ).fetchall()
         total = conn.execute(
             "SELECT COUNT(*) FROM strikes WHERE ts >= ?", (since,)
@@ -177,7 +202,7 @@ def query_history(period):
                 buckets[key] += 1
         counts = [buckets[k] for k in ordered_keys]
 
-    else:  # 10y
+    else:
         current_year = datetime.now(timezone.utc).year
         for y in range(current_year - 9, current_year + 1):
             key = str(y)
@@ -200,7 +225,6 @@ def query_history(period):
 
 # -------------------- Pomocné funkcie --------------------
 def in_watch_area(lat, lon):
-    """Celé Slovensko + cca 20 km za hranicami (bounding box)."""
     return SK_LAT_MIN <= lat <= SK_LAT_MAX and SK_LON_MIN <= lon <= SK_LON_MAX
 
 def haversine(lat1, lon1, lat2, lon2):
@@ -259,11 +283,8 @@ def on_message(client, userdata, msg):
         now = time.time()
         dist = haversine(CENTER_LAT, CENTER_LON, lat, lon)
         recent_strikes.append((now, dist, lat, lon))
-
-        # ulož do histórie
         save_strike(now, lat, lon, dist)
 
-        # vyčisti staré z pamäte (10 min okno)
         while recent_strikes and recent_strikes[0][0] < now - TIME_WINDOW_SEC:
             recent_strikes.popleft()
 
@@ -308,7 +329,6 @@ def api_strikes():
 @app.route("/api/stats")
 def api_stats():
     now = time.time()
-    # bin-y vzdialenosti od stredu SR (0–50 … 200–250 km)
     bins = [0] * 5
     times = []
     distances = []
@@ -327,6 +347,7 @@ def api_stats():
     nearest = round(min(distances), 1) if distances else None
     avg_dist = round(sum(distances) / len(distances), 1) if distances else None
     peak_min = max(minute_counts) if minute_counts else 0
+    db_info = get_db_collection_info()
 
     return jsonify({
         "distance_bins": bins,
@@ -336,7 +357,10 @@ def api_stats():
         "total": len(distances),
         "nearest_km": nearest,
         "avg_km": avg_dist,
-        "peak_per_min": peak_min
+        "peak_per_min": peak_min,
+        "db_since": db_info["since"],
+        "db_running_for": db_info["running_for"],
+        "db_total_all": db_info["total_all"],
     })
 
 @app.route("/api/history")
@@ -358,39 +382,30 @@ DASHBOARD = """
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <style>
   :root {
-    --bg: #0f172a;
-    --card: #1e293b;
-    --border: #334155;
-    --text: #e2e8f0;
-    --muted: #94a3b8;
-    --accent: #38bdf8;
-    --orange: #f97316;
-    --red: #ef4444;
-    --green: #22c55e;
+    --bg: #0f172a; --card: #1e293b; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+    --orange: #f97316; --red: #ef4444; --green: #22c55e;
   }
   * { box-sizing: border-box; }
   body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); }
   header {
     padding:14px 20px; background:var(--card);
-    display:flex; justify-content:space-between; align-items:center;
-    border-bottom:1px solid var(--border);
+    display:flex; justify-content:space-between; align-items:center; gap:12px;
+    border-bottom:1px solid var(--border); flex-wrap:wrap;
   }
   h1 { margin:0; font-size:1.25rem; font-weight:600; }
+  .header-right { text-align:right; }
   #status { font-size:0.85rem; color:var(--muted); }
+  #dbInfo { font-size:0.8rem; color:#64748b; margin-top:2px; }
   #map { height:42vh; min-height:240px; }
 
   .stats {
-    display:grid;
-    grid-template-columns:repeat(4, 1fr);
-    gap:12px;
-    padding:16px 16px 0;
+    display:grid; grid-template-columns:repeat(4, 1fr);
+    gap:12px; padding:16px 16px 0;
   }
   .stat-card {
-    background:var(--card);
-    border-radius:12px;
-    padding:14px 16px;
-    border:1px solid var(--border);
-    text-align:center;
+    background:var(--card); border-radius:12px; padding:14px 16px;
+    border:1px solid var(--border); text-align:center;
   }
   .stat-card .value { font-size:1.6rem; font-weight:700; line-height:1.2; }
   .stat-card .label {
@@ -403,24 +418,14 @@ DASHBOARD = """
   .stat-card.peak .value { color:var(--green); }
 
   .charts {
-    display:grid;
-    grid-template-columns:1fr 1fr;
-    gap:16px;
-    padding:16px;
+    display:grid; grid-template-columns:1fr 1fr; gap:16px; padding:16px;
   }
   .card {
-    background:var(--card);
-    border-radius:12px;
-    padding:16px;
-    border:1px solid var(--border);
+    background:var(--card); border-radius:12px; padding:16px; border:1px solid var(--border);
   }
   .card h2 {
-    margin:0 0 12px;
-    font-size:0.9rem;
-    font-weight:600;
-    color:var(--muted);
-    text-transform:uppercase;
-    letter-spacing:0.04em;
+    margin:0 0 12px; font-size:0.9rem; font-weight:600; color:var(--muted);
+    text-transform:uppercase; letter-spacing:0.04em;
   }
   .chart-wrap { position:relative; height:200px; }
 
@@ -465,7 +470,10 @@ DASHBOARD = """
 <body>
 <header>
   <h1>{{ title }}</h1>
-  <div id="status">Načítavam…</div>
+  <div class="header-right">
+    <div id="status">Načítavam…</div>
+    <div id="dbInfo"></div>
+  </div>
 </header>
 
 <div id="map"></div>
@@ -527,7 +535,6 @@ L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
   attribution: '© OpenStreetMap'
 }).addTo(map);
 
-// Bounding box: SR + 20 km
 const boundsRect = L.rectangle(
   [[47.55, 16.55], [49.80, 22.85]],
   { color: '#38bdf8', weight: 2, fillOpacity: 0.04, dashArray: '6 4' }
@@ -544,13 +551,8 @@ const chartDefaults = {
   plugins: {
     legend: { display: false },
     tooltip: {
-      backgroundColor: '#1e293b',
-      titleColor: '#e2e8f0',
-      bodyColor: '#94a3b8',
-      borderColor: '#334155',
-      borderWidth: 1,
-      padding: 10,
-      displayColors: false
+      backgroundColor: '#1e293b', titleColor: '#e2e8f0', bodyColor: '#94a3b8',
+      borderColor: '#334155', borderWidth: 1, padding: 10, displayColors: false
     }
   },
   scales: {
@@ -572,12 +574,10 @@ const timeChart = new Chart(document.getElementById('timeChart'), {
     labels: [],
     datasets: [{
       label: 'Blesky / min', data: [],
-      borderColor: '#38bdf8',
-      backgroundColor: 'rgba(56, 189, 248, 0.15)',
+      borderColor: '#38bdf8', backgroundColor: 'rgba(56, 189, 248, 0.15)',
       borderWidth: 2.5, fill: true, tension: 0.35,
       pointRadius: 4, pointHoverRadius: 6,
-      pointBackgroundColor: '#38bdf8',
-      pointBorderColor: '#0f172a', pointBorderWidth: 2
+      pointBackgroundColor: '#38bdf8', pointBorderColor: '#0f172a', pointBorderWidth: 2
     }]
   },
   options: {
@@ -593,14 +593,12 @@ const timeChart = new Chart(document.getElementById('timeChart'), {
 });
 
 const distColors = ['#ef4444','#f97316','#eab308','#22d3ee','#38bdf8'];
-
 const distChart = new Chart(document.getElementById('distChart'), {
   type: 'bar',
   data: {
     labels: [],
     datasets: [{
-      label: 'Počet', data: [],
-      backgroundColor: distColors,
+      label: 'Počet', data: [], backgroundColor: distColors,
       borderWidth: 0, borderRadius: 6, borderSkipped: false
     }]
   },
@@ -690,6 +688,15 @@ async function refresh() {
 
     document.getElementById('status').textContent =
       `${s.count} bleskov za posledných 10 min  ·  ${new Date().toLocaleTimeString()}`;
+
+    // Info o zbieraní dát
+    const dbEl = document.getElementById('dbInfo');
+    if (st.db_since) {
+      dbEl.textContent =
+        `Dáta od ${st.db_since}  ·  beží ${st.db_running_for}  ·  ${st.db_total_all.toLocaleString('sk-SK')} záznamov`;
+    } else {
+      dbEl.textContent = 'Databáza zatiaľ bez záznamov';
+    }
 
     document.getElementById('statTotal').textContent = st.total;
     document.getElementById('statNearest').textContent =
