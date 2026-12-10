@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Lightning Alert → APRS + Web Dashboard (mapa + grafy)
-Okruh 150 km od Košíc, Blitzortung MQTT
+Celé Slovensko + 20 km za hranicami, Blitzortung MQTT
 História: týždeň / mesiac / rok / 10 rokov (SQLite)
 """
 
@@ -24,9 +24,16 @@ CALLSIGN   = "OM8AKX"        # ← zmeň
 PASSCODE   = "20406"         # ← zmeň
 SSID       = "-15"
 
-CENTER_LAT = 48.72
-CENTER_LON = 21.26
-RADIUS_KM  = 150
+# Geografický stred Slovenska (na výpočet vzdialenosti / smeru)
+CENTER_LAT = 48.67
+CENTER_LON = 19.70
+
+# Bounding box: Slovensko + cca 20 km za hranicami
+# (1° lat ≈ 111 km, 1° lon ≈ 74 km pri 48.5°N → 20 km ≈ 0.18° / 0.27°)
+SK_LAT_MIN = 47.55
+SK_LAT_MAX = 49.80
+SK_LON_MIN = 16.55
+SK_LON_MAX = 22.85
 
 MIN_STRIKES     = 5
 TIME_WINDOW_SEC = 600
@@ -35,13 +42,20 @@ COOLDOWN_SEC    = 900
 MQTT_HOST = "blitzortung.ha.sed.pl"
 MQTT_PORT = 1883
 
-GEOHASHES = ["u2x", "u2z", "u2w", "u2y", "u2r", "u2p", "u2n", "u2q", "u3", "u8", "u9"]
+# Geohashes pokrývajúce celé Slovensko a okolie
+GEOHASHES = [
+    "u2n", "u2p", "u2q", "u2r",
+    "u2w", "u2x", "u2y", "u2z",
+    "u8b", "u8c", "u8f", "u8g",
+    "u8u", "u8v", "u8y", "u8z",
+    "u9", "u3",
+]
 
 WEB_HOST = "0.0.0.0"
 WEB_PORT = 8081
 
 # Nadpis dashboardu (zobrazí sa v hlavičke a v title)
-DASHBOARD_TITLE = "⚡ Výskyt bleskov do 150 km od Košíc"
+DASHBOARD_TITLE = "⚡ Blesky – Slovensko + 20 km"
 
 # Cesta k SQLite databáze (história úderov)
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strikes.db")
@@ -51,7 +65,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger("lightning-aprs")
 
 # Dáta v pamäti (posledných 10 min pre alert + živý dashboard)
-recent_strikes = deque(maxlen=500)   # (timestamp, dist_km, lat, lon)
+recent_strikes = deque(maxlen=2000)   # (timestamp, dist_km, lat, lon)
 last_alert_time = 0.0
 _db_lock = threading.Lock()
 
@@ -118,12 +132,10 @@ def query_history(period):
         ).fetchone()[0]
         conn.close()
 
-    # Agregácia podľa obdobia
     buckets = {}
     labels = []
 
     if period == "week":
-        # po dňoch (7 dí)
         for i in range(6, -1, -1):
             day = datetime.now(timezone.utc).date() - timedelta(days=i)
             key = day.isoformat()
@@ -136,7 +148,6 @@ def query_history(period):
         counts = [buckets[k] for k in sorted(buckets.keys())]
 
     elif period == "month":
-        # po dňoch (posledných 30)
         for i in range(29, -1, -1):
             day = datetime.now(timezone.utc).date() - timedelta(days=i)
             key = day.isoformat()
@@ -149,29 +160,15 @@ def query_history(period):
         counts = [buckets[k] for k in sorted(buckets.keys())]
 
     elif period == "year":
-        # po týždňoch (~52)
         now_dt = datetime.now(timezone.utc)
-        for i in range(51, -1, -1):
-            week_start = (now_dt - timedelta(weeks=i)).date()
-            # ISO week key
-            iso = week_start.isocalendar()
-            key = f"{iso[0]}-W{iso[1]:02d}"
-            if key not in buckets:
-                labels.append(f"W{iso[1]}")
-                buckets[key] = 0
-        # re-build ordered
         ordered_keys = []
         for i in range(51, -1, -1):
             week_start = (now_dt - timedelta(weeks=i)).date()
             iso = week_start.isocalendar()
             key = f"{iso[0]}-W{iso[1]:02d}"
             ordered_keys.append(key)
-            if key not in buckets:
-                buckets[key] = 0
-        labels = []
-        for k in ordered_keys:
-            # label = week number
-            labels.append(k.split("-W")[1])
+            buckets[key] = 0
+        labels = [k.split("-W")[1] for k in ordered_keys]
         for ts, _ in rows:
             dt = datetime.fromtimestamp(ts, timezone.utc)
             iso = dt.isocalendar()
@@ -180,7 +177,7 @@ def query_history(period):
                 buckets[key] += 1
         counts = [buckets[k] for k in ordered_keys]
 
-    else:  # 10y – po rokoch
+    else:  # 10y
         current_year = datetime.now(timezone.utc).year
         for y in range(current_year - 9, current_year + 1):
             key = str(y)
@@ -202,6 +199,10 @@ def query_history(period):
     }
 
 # -------------------- Pomocné funkcie --------------------
+def in_watch_area(lat, lon):
+    """Celé Slovensko + cca 20 km za hranicami (bounding box)."""
+    return SK_LAT_MIN <= lat <= SK_LAT_MAX and SK_LON_MIN <= lon <= SK_LON_MAX
+
 def haversine(lat1, lon1, lat2, lon2):
     R = 6371.0
     dlat = math.radians(lat2 - lat1)
@@ -227,7 +228,7 @@ def send_aprs_alert(count, nearest_km, direction):
     try:
         AIS = aprslib.IS(CALLSIGN + SSID, passwd=PASSCODE, port=14580)
         AIS.connect()
-        text = f"Blesky {count}x v okruhu {RADIUS_KM}km od Kosic, najblizsi {nearest_km:.0f}km {direction} (Blitzortung)"
+        text = f"Blesky {count}x na Slovensku (+20km), najblizsi {nearest_km:.0f}km {direction} od stredu SR (Blitzortung)"
         packet = f"{CALLSIGN}{SSID}>APRS,TCPIP*:>{text}"
         AIS.sendall(packet)
         log.info(f"APRS: {text}")
@@ -252,14 +253,14 @@ def on_message(client, userdata, msg):
         lat, lon = data.get("lat"), data.get("lon")
         if lat is None or lon is None:
             return
-        dist = haversine(CENTER_LAT, CENTER_LON, lat, lon)
-        if dist > RADIUS_KM:
+        if not in_watch_area(lat, lon):
             return
 
         now = time.time()
+        dist = haversine(CENTER_LAT, CENTER_LON, lat, lon)
         recent_strikes.append((now, dist, lat, lon))
 
-        # ulož do histórie (vždy)
+        # ulož do histórie
         save_strike(now, lat, lon, dist)
 
         # vyčisti staré z pamäte (10 min okno)
@@ -296,7 +297,10 @@ def api_strikes():
         })
     return jsonify({
         "center": {"lat": CENTER_LAT, "lon": CENTER_LON},
-        "radius_km": RADIUS_KM,
+        "bounds": {
+            "lat_min": SK_LAT_MIN, "lat_max": SK_LAT_MAX,
+            "lon_min": SK_LON_MIN, "lon_max": SK_LON_MAX
+        },
         "count": len(points),
         "strikes": points
     })
@@ -304,16 +308,17 @@ def api_strikes():
 @app.route("/api/stats")
 def api_stats():
     now = time.time()
-    bins = [0]*6
+    # bin-y vzdialenosti od stredu SR (0–50 … 200–250 km)
+    bins = [0] * 5
     times = []
     distances = []
     for ts, dist, _, _ in recent_strikes:
-        idx = min(5, int(dist // 25))
+        idx = min(4, int(dist // 50))
         bins[idx] += 1
         times.append(ts)
         distances.append(dist)
 
-    minute_counts = [0]*10
+    minute_counts = [0] * 10
     for ts in times:
         age_min = int((now - ts) // 60)
         if 0 <= age_min < 10:
@@ -325,7 +330,7 @@ def api_stats():
 
     return jsonify({
         "distance_bins": bins,
-        "distance_labels": ["0–25", "25–50", "50–75", "75–100", "100–125", "125–150"],
+        "distance_labels": ["0–50", "50–100", "100–150", "150–200", "200–250"],
         "time_counts": minute_counts,
         "time_labels": [f"-{9-i} min" for i in range(10)],
         "total": len(distances),
@@ -419,66 +424,31 @@ DASHBOARD = """
   }
   .chart-wrap { position:relative; height:200px; }
 
-  /* História */
-  .history-section {
-    padding:0 16px 24px;
-  }
+  .history-section { padding:0 16px 24px; }
   .history-header {
-    display:flex;
-    justify-content:space-between;
-    align-items:center;
-    flex-wrap:wrap;
-    gap:12px;
-    margin-bottom:12px;
+    display:flex; justify-content:space-between; align-items:center;
+    flex-wrap:wrap; gap:12px; margin-bottom:12px;
   }
   .history-header h2 {
-    margin:0;
-    font-size:0.95rem;
-    font-weight:600;
-    color:var(--muted);
-    text-transform:uppercase;
-    letter-spacing:0.04em;
+    margin:0; font-size:0.95rem; font-weight:600; color:var(--muted);
+    text-transform:uppercase; letter-spacing:0.04em;
   }
-  .period-btns {
-    display:flex;
-    gap:6px;
-    flex-wrap:wrap;
-  }
+  .period-btns { display:flex; gap:6px; flex-wrap:wrap; }
   .period-btns button {
-    background:var(--card);
-    border:1px solid var(--border);
-    color:var(--muted);
-    padding:6px 14px;
-    border-radius:8px;
-    cursor:pointer;
-    font-size:0.85rem;
+    background:var(--card); border:1px solid var(--border); color:var(--muted);
+    padding:6px 14px; border-radius:8px; cursor:pointer; font-size:0.85rem;
     transition: all 0.15s;
   }
   .period-btns button:hover { border-color:var(--accent); color:var(--text); }
   .period-btns button.active {
-    background:rgba(56,189,248,0.15);
-    border-color:var(--accent);
-    color:var(--accent);
+    background:rgba(56,189,248,0.15); border-color:var(--accent); color:var(--accent);
   }
   .history-card {
-    background:var(--card);
-    border-radius:12px;
-    padding:16px;
-    border:1px solid var(--border);
+    background:var(--card); border-radius:12px; padding:16px; border:1px solid var(--border);
   }
-  .history-stats {
-    display:flex;
-    gap:24px;
-    margin-bottom:12px;
-    flex-wrap:wrap;
-  }
-  .history-stats .hs {
-    font-size:0.9rem;
-  }
-  .history-stats .hs span {
-    color:var(--accent);
-    font-weight:600;
-  }
+  .history-stats { display:flex; gap:24px; margin-bottom:12px; flex-wrap:wrap; }
+  .history-stats .hs { font-size:0.9rem; }
+  .history-stats .hs span { color:var(--accent); font-weight:600; }
   .history-chart-wrap { position:relative; height:260px; }
 
   @media (max-width:900px) {
@@ -507,11 +477,11 @@ DASHBOARD = """
   </div>
   <div class="stat-card nearest">
     <div class="value" id="statNearest">–</div>
-    <div class="label">Najbližší</div>
+    <div class="label">Najbližší*</div>
   </div>
   <div class="stat-card avg">
     <div class="value" id="statAvg">–</div>
-    <div class="label">Priemer</div>
+    <div class="label">Priemer*</div>
   </div>
   <div class="stat-card peak">
     <div class="value" id="statPeak">–</div>
@@ -525,12 +495,11 @@ DASHBOARD = """
     <div class="chart-wrap"><canvas id="timeChart"></canvas></div>
   </div>
   <div class="card">
-    <h2>Vzdialenosť úderov (km)</h2>
+    <h2>Vzdialenosť od stredu SR (km)</h2>
     <div class="chart-wrap"><canvas id="distChart"></canvas></div>
   </div>
 </div>
 
-<!-- HISTÓRIA -->
 <div class="history-section">
   <div class="history-header">
     <h2>História úderov</h2>
@@ -544,22 +513,26 @@ DASHBOARD = """
   <div class="history-card">
     <div class="history-stats">
       <div class="hs">Celkom: <span id="histTotal">–</span></div>
-      <div class="hs">Najbližší: <span id="histNearest">–</span></div>
-      <div class="hs">Priemer: <span id="histAvg">–</span></div>
+      <div class="hs">Najbližší*: <span id="histNearest">–</span></div>
+      <div class="hs">Priemer*: <span id="histAvg">–</span></div>
     </div>
     <div class="history-chart-wrap"><canvas id="historyChart"></canvas></div>
   </div>
+  <p style="font-size:0.75rem;color:#64748b;margin:8px 2px 0;">* vzdialenosť od geografického stredu Slovenska</p>
 </div>
 
 <script>
-const map = L.map('map').setView([48.72, 21.26], 8);
+const map = L.map('map').setView([48.67, 19.70], 7);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
   attribution: '© OpenStreetMap'
 }).addTo(map);
 
-const circle = L.circle([48.72, 21.26], {
-  radius: 150000, color: '#38bdf8', weight: 2, fillOpacity: 0.04
-}).addTo(map);
+// Bounding box: SR + 20 km
+const boundsRect = L.rectangle(
+  [[47.55, 16.55], [49.80, 22.85]],
+  { color: '#38bdf8', weight: 2, fillOpacity: 0.04, dashArray: '6 4' }
+).addTo(map);
+map.fitBounds(boundsRect.getBounds(), { padding: [20, 20] });
 
 let markers = L.layerGroup().addTo(map);
 let currentPeriod = 'week';
@@ -619,7 +592,7 @@ const timeChart = new Chart(document.getElementById('timeChart'), {
   }
 });
 
-const distColors = ['#ef4444','#f97316','#eab308','#84cc16','#22d3ee','#38bdf8'];
+const distColors = ['#ef4444','#f97316','#eab308','#22d3ee','#38bdf8'];
 
 const distChart = new Chart(document.getElementById('distChart'), {
   type: 'bar',
@@ -653,10 +626,7 @@ const historyChart = new Chart(document.getElementById('historyChart'), {
     datasets: [{
       label: 'Údery', data: [],
       backgroundColor: 'rgba(56, 189, 248, 0.7)',
-      borderColor: '#38bdf8',
-      borderWidth: 0,
-      borderRadius: 4,
-      borderSkipped: false
+      borderWidth: 0, borderRadius: 4, borderSkipped: false
     }]
   },
   options: {
@@ -693,8 +663,6 @@ async function loadHistory(period) {
 
     historyChart.data.labels = h.labels;
     historyChart.data.datasets[0].data = h.counts;
-
-    // farby podľa intenzity
     const max = Math.max(...h.counts, 1);
     historyChart.data.datasets[0].backgroundColor = h.counts.map(c => {
       const t = c / max;
@@ -703,7 +671,6 @@ async function loadHistory(period) {
       if (t > 0.15) return 'rgba(234, 179, 8, 0.7)';
       return 'rgba(56, 189, 248, 0.65)';
     });
-
     historyChart.update('active');
   } catch (e) {
     console.error('History error', e);
@@ -736,7 +703,7 @@ async function refresh() {
       L.circleMarker([p.lat, p.lon], {
         radius: 6, color: colorByAge(p.age), fillColor: colorByAge(p.age),
         fillOpacity: 0.85, weight: 1
-      }).bindPopup(`<b>${p.dist} km</b><br>${p.time} UTC`).addTo(markers);
+      }).bindPopup(`<b>${p.dist} km od stredu</b><br>${p.time} UTC`).addTo(markers);
     });
 
     timeChart.data.labels = st.time_labels;
@@ -755,7 +722,6 @@ async function refresh() {
 refresh();
 loadHistory('week');
 setInterval(refresh, 15000);
-// históriu obnovujeme menej často
 setInterval(() => loadHistory(currentPeriod), 60000);
 </script>
 </body>
@@ -769,7 +735,7 @@ def index():
 # -------------------- Main --------------------
 if __name__ == "__main__":
     init_db()
-    log.info("Spúšťam MQTT + Web dashboard na porte %d", WEB_PORT)
+    log.info("Spúšťam MQTT + Web dashboard na porte %d (SR + 20 km)", WEB_PORT)
     t = threading.Thread(target=mqtt_thread, daemon=True)
     t.start()
     app.run(host=WEB_HOST, port=WEB_PORT, debug=False, use_reloader=False)
